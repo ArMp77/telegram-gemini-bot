@@ -17,10 +17,10 @@ if (!TELEGRAM_TOKEN || !GROQ_API_KEY) {
 const groq = new Groq({ apiKey: GROQ_API_KEY });
 const bot = new TelegramBot(TELEGRAM_TOKEN, { polling: false });
 
-// MEMORIA TEMPORAL EN SERVIDOR
-const historialChats = {};       // Guarda el ticket del cliente
-const borradoresPendientes = {};  // Guarda el borrador generado antes de confirmar
-const estadoEdicion = {};        // Guarda qué campo está corrigiendo el usuario
+// MEMORIA TEMPORAL EN SERVIDOR (se limpia al reiniciar/dormir el contenedor)
+const historialChats = new Map();
+const borradoresPendientes = new Map();
+const estadoEdicion = new Map();
 
 const VOCABULARIO_TELECOM = "ThunderNet, ONU LANLY, Mercusys, ZTE, Huawei, Fiberhome, TP-Link, G51S, MR30G, PTB, IPTV, dBm, NAP, fusionado, refusionar, acometida, potencia, sin evidencia fotográfica, sin fluido eléctrico, sin luz en la zona, tirrap, tirraps, roseta, conector APC, conector UPC, metros de fibra, bobina, patchcord, teipe.";
 
@@ -69,9 +69,7 @@ REGLAS DE ORO:
    - "roseta", "rosetas", "roset" --> roseta
    - "apc", "a pe ce" --> APC
    - "upc", "u pe ce" --> UPC
-   12. REGLA DE EXTRACCIÓN DE COORDENADAS: Identifica y extrae las coordenadas geográficas (formato de latitud y longitud separadas por coma, ej: 7.8389673, -67.4254397) ya sea que vengan en el texto del ticket o dictadas por el técnico. Si no se proporcionan, déjalo en blanco.
-
-
+12. REGLA DE EXTRACCIÓN DE COORDENADAS: Identifica y extrae las coordenadas geográficas (formato de latitud y longitud separadas por coma, ej: 7.8389673, -67.4254397) ya sea que vengan en el texto del ticket o dictadas por el técnico. Si no se proporcionan, déjalo en blanco.
 
 PLANTILLA DE SALIDA OBLIGATORIA:
 
@@ -105,7 +103,6 @@ Potencias⚡️: [Potencia dBm / Potencia dBm (distancia en metros con m final, 
 Técnicos: Equipo #01 Alfredo Meléndez/Jaime Sanz
 `;
 
-// FUNCIONES AUXILIARES DE TECLADO INTERACTIVO
 function obtenerBotoneraPrincipal() {
   return {
     inline_keyboard: [
@@ -138,73 +135,106 @@ function obtenerBotoneraCampos() {
   };
 }
 
+async function enviarSeguro(chatId, texto, opciones = {}) {
+  try {
+    return await bot.sendMessage(chatId, texto, opciones);
+  } catch (err) {
+    if (opciones.parse_mode) {
+      const { parse_mode, ...sinFormato } = opciones;
+      return await bot.sendMessage(chatId, texto, sinFormato);
+    }
+    throw err;
+  }
+}
+
+async function transcribirAudio(fileId) {
+  const fileLink = await bot.getFileLink(fileId);
+  const resAudio = await fetch(fileLink);
+  const buffer = await resAudio.buffer();
+  const transcription = await groq.audio.transcriptions.create({
+    file: await Groq.toFile(buffer, "audio.ogg"),
+    model: "whisper-large-v3",
+    language: "es",
+    prompt: VOCABULARIO_TELECOM,
+    temperature: 0.0
+  });
+  return transcription.text;
+}
+
+function limpiarMemoriaChat(chatId) {
+  historialChats.delete(chatId);
+  borradoresPendientes.delete(chatId);
+  estadoEdicion.delete(chatId);
+}
+
 async function procesarMensaje(msg) {
   const chatId = msg.chat.id;
   const textoEntrante = msg.text ? msg.text.trim() : "";
+  const comandoBase = textoEntrante.split(/\s+/)[0].split("@")[0].toLowerCase();
 
-  // 1. MANEJO DE COMANDOS DE ESTADO (/nuevo y /cancelar)
-  if (textoEntrante === "/nuevo" || textoEntrante === "/cancelar") {
-    delete historialChats[chatId];
-    delete borradoresPendientes[chatId];
-    delete estadoEdicion[chatId];
-    bot.sendMessage(chatId, "🧹 *Memoria limpiada con éxito.* Puedes enviar el ticket del nuevo cliente.", { parse_mode: "Markdown" });
+  // 1. LIMPIEZA INMEDIATA DE MEMORIA (/nuevo y /cancelar)
+  if (comandoBase === "/nuevo" || comandoBase === "/cancelar") {
+    limpiarMemoriaChat(chatId);
+    try {
+      await enviarSeguro(
+        chatId,
+        "🧹 *Memoria limpiada con éxito.* Puedes enviar el ticket del nuevo cliente.",
+        { parse_mode: "Markdown" }
+      );
+    } catch (err) {
+      console.error("❌ Error enviando confirmación de /nuevo:", err);
+    }
     return;
   }
 
-  // 2. SI EL USUARIO ESTÁ EN MODO DE EDICIÓN DE UN CAMPO ESPECÍFICO
-  if (estadoEdicion[chatId]) {
-    const campoAEditar = estadoEdicion[chatId];
-    delete estadoEdicion[chatId]; // Salir del modo edición
+  // 2. MODO EDICIÓN DE CAMPO
+  if (estadoEdicion.has(chatId)) {
+    const campoAEditar = estadoEdicion.get(chatId);
+    estadoEdicion.delete(chatId);
 
-    bot.sendMessage(chatId, `⏳ Aplicando corrección en *${campoAEditar}*...`, { parse_mode: "Markdown" });
+    try {
+      await enviarSeguro(chatId, `⏳ Aplicando corrección en *${campoAEditar}*...`, { parse_mode: "Markdown" });
 
-    let nuevoDato = textoEntrante;
-    if (msg.voice) {
-      const fileLink = await bot.getFileLink(msg.voice.file_id);
-      const resAudio = await fetch(fileLink);
-      const buffer = await resAudio.buffer();
-      const transcription = await groq.audio.transcriptions.create({
-        file: await Groq.toFile(buffer, "audio.ogg"),
-        model: "whisper-large-v3",
-        language: "es",
-        prompt: VOCABULARIO_TELECOM,
+      let nuevoDato = textoEntrante;
+      if (msg.voice) {
+        nuevoDato = await transcribirAudio(msg.voice.file_id);
+      }
+
+      const borradorPrevio = borradoresPendientes.get(chatId) || "";
+      const completion = await groq.chat.completions.create({
+        messages: [
+          {
+            role: "system",
+            content: "Eres un editor estricto de plantillas. Tu ÚNICA función es devolver la plantilla con el campo actualizado. NUNCA agregues títulos, encabezados ni frases como 'REPORTE ACTUALIZADO:', 'AQUÍ TIENES EL REPORTE:', etc. Comienza la salida DIRECTAMENTE con el primer campo de la plantilla."
+          },
+          {
+            role: "user",
+            content: `PLANTILLA ACTUAL:\n${borradorPrevio}\n\nCAMPO A MODIFICAR: ${campoAEditar}\nNUEVO VALOR: ${nuevoDato}`
+          }
+        ],
+        model: "openai/gpt-oss-120b",
         temperature: 0.0
       });
-      nuevoDato = transcription.text;
+
+      const borradorActualizado = completion.choices[0]?.message?.content || borradorPrevio;
+      borradoresPendientes.set(chatId, borradorActualizado);
+
+      await enviarSeguro(chatId, `📝 *VISTA PREVIA ACTUALIZADA*\n\n${borradorActualizado}`, {
+        parse_mode: "Markdown",
+        reply_markup: obtenerBotoneraPrincipal()
+      });
+    } catch (error) {
+      console.error("❌ ERROR EN MODO EDICIÓN:", error);
+      await enviarSeguro(chatId, "❌ Hubo un error aplicando la corrección.");
     }
-
-    // Pedir a Llama que reemplace solo esa sección dentro del borrador actual
-    const borradorPrevio = borradoresPendientes[chatId];
-    const completion = await groq.chat.completions.create({
-      messages: [
-        { 
-          role: "system", 
-          content: "Eres un editor estricto de plantillas. Tu ÚNICA función es devolver la plantilla con el campo actualizado. NUNCA agregues títulos, encabezados ni frases como 'REPORTE ACTUALIZADO:', 'AQUÍ TIENES EL REPORTE:', etc. Comienza la salida DIRECTAMENTE con el primer campo de la plantilla." 
-        },
-        { 
-          role: "user", 
-          content: `PLANTILLA ACTUAL:\n${borradorPrevio}\n\nCAMPO A MODIFICAR: ${campoAEditar}\nNUEVO VALOR: ${nuevoDato}` 
-        }
-      ],
-      model: "openai/gpt-oss-120b",
-      temperature: 0.0
-    });
-
-    const borradorActualizado = completion.choices[0]?.message?.content || borradorPrevio;
-    borradoresPendientes[chatId] = borradorActualizado;
-
-    bot.sendMessage(chatId, `📝 *VISTA PREVIA ACTUALIZADA*\n\n${borradorActualizado}`, {
-      parse_mode: "Markdown",
-      reply_markup: obtenerBotoneraPrincipal()
-    });
     return;
   }
 
-  // 3. FLUJO CONVENCIONAL DE RECEPCIÓN (TICKET O AUDIO DE CAMPO)
+  // 3. FLUJO CONVENCIONAL (TICKET O AUDIO)
   try {
     if (msg.text) {
-      bot.sendMessage(chatId, "⏳ Guardando ticket y generando borrador...");
-      historialChats[chatId] = msg.text;
+      await enviarSeguro(chatId, "⏳ Guardando ticket y generando borrador...");
+      historialChats.set(chatId, msg.text);
 
       const completion = await groq.chat.completions.create({
         messages: [
@@ -216,103 +246,87 @@ async function procesarMensaje(msg) {
       });
 
       const borrador = completion.choices[0]?.message?.content || "Error generando el borrador.";
-      borradoresPendientes[chatId] = borrador;
+      borradoresPendientes.set(chatId, borrador);
 
-      bot.sendMessage(chatId, `📝 *BORRADOR DE REPORTE*\n\n${borrador}`, {
+      await enviarSeguro(chatId, `📝 *BORRADOR DE REPORTE*\n\n${borrador}`, {
         parse_mode: "Markdown",
         reply_markup: obtenerBotoneraPrincipal()
       });
-    } 
-    else if (msg.voice) {
-      bot.sendMessage(chatId, "⏳ Transcribiendo audio de campo y generando borrador...");
+    } else if (msg.voice) {
+      await enviarSeguro(chatId, "⏳ Transcribiendo audio de campo y generando borrador...");
 
-      const fileLink = await bot.getFileLink(msg.voice.file_id);
-      const resAudio = await fetch(fileLink);
-      const buffer = await resAudio.buffer();
-
-      const transcription = await groq.audio.transcriptions.create({
-        file: await Groq.toFile(buffer, "audio.ogg"),
-        model: "whisper-large-v3",
-        language: "es",
-        prompt: VOCABULARIO_TELECOM,
-        temperature: 0.0
-      });
-
-      const textoAudio = transcription.text;
-      const contextoPrevio = historialChats[chatId] ? `TICKET PREVIO RECIBIDO:\n${historialChats[chatId]}\n\n` : "";
+      const textoAudio = await transcribirAudio(msg.voice.file_id);
+      const ticketPrevio = historialChats.get(chatId);
+      const contextoPrevio = ticketPrevio ? `TICKET PREVIO RECIBIDO:\n${ticketPrevio}\n\n` : "";
 
       const completion = await groq.chat.completions.create({
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `${contextoPrevio}DICTADO DE CAMPO TRANSCITO:\n${textoAudio}` }
+          { role: "user", content: `${contextoPrevio}DICTADO DE CAMPO TRANSCRITO:\n${textoAudio}` }
         ],
         model: "openai/gpt-oss-120b",
         temperature: 0.0
       });
 
       const borrador = completion.choices[0]?.message?.content || "Error generando el borrador.";
-      borradoresPendientes[chatId] = borrador;
+      borradoresPendientes.set(chatId, borrador);
 
-      bot.sendMessage(chatId, `📝 *BORRADOR DE REPORTE*\n\n${borrador}`, {
+      await enviarSeguro(chatId, `📝 *BORRADOR DE REPORTE*\n\n${borrador}`, {
         parse_mode: "Markdown",
         reply_markup: obtenerBotoneraPrincipal()
       });
     }
   } catch (error) {
-    console.error('❌ ERROR PROCESANDO MENSAJE:', error);
-    bot.sendMessage(chatId, '❌ Hubo un error procesando la información.');
+    console.error("❌ ERROR PROCESANDO MENSAJE:", error);
+    await enviarSeguro(chatId, "❌ Hubo un error procesando la información.");
   }
 }
 
-// 4. MANEJO DE EVENTOS DE BOTONES (CALLBACK QUERIES)
 async function procesarCallbackQuery(callbackQuery) {
   const message = callbackQuery.message;
   const chatId = message.chat.id;
   const messageId = message.message_id;
   const data = callbackQuery.data;
 
-  // Confirmación al cliente de la pulsación del botón
-  bot.answerCallbackQuery(callbackQuery.id);
+  try {
+    await bot.answerCallbackQuery(callbackQuery.id);
+  } catch (_) {}
 
   if (data === "confirmar_reporte") {
-    const borradorFinal = borradoresPendientes[chatId];
+    const borradorFinal = borradoresPendientes.get(chatId);
     if (!borradorFinal) {
-      bot.sendMessage(chatId, "❌ No hay un borrador activo para confirmar.");
+      await enviarSeguro(chatId, "❌ No hay un borrador activo para confirmar.");
       return;
     }
 
-    // Editar mensaje para eliminar los botones y entregar la versión definitiva
-    bot.editMessageText(`📋 *REPORTE TÉCNICO OFICIAL*\n\n\`\`\`\n${borradorFinal}\n\`\`\``, {
+    await bot.editMessageText(`📋 *REPORTE TÉCNICO OFICIAL*\n\n\`\`\`\n${borradorFinal}\n\`\`\``, {
       chat_id: chatId,
       message_id: messageId,
       parse_mode: "Markdown"
     });
 
-    bot.sendMessage(chatId, "✅ *Reporte listo para copiar o reenviar.* Puedes usar /nuevo para iniciar otro ticket.");
-    delete borradoresPendientes[chatId];
-  } 
-  else if (data === "menu_edicion") {
-    bot.editMessageReplyMarkup(obtenerBotoneraCampos(), {
+    await enviarSeguro(chatId, "✅ *Reporte listo para copiar o reenviar.* Puedes usar /nuevo para iniciar otro ticket.", {
+      parse_mode: "Markdown"
+    });
+    borradoresPendientes.delete(chatId);
+  } else if (data === "menu_edicion") {
+    await bot.editMessageReplyMarkup(obtenerBotoneraCampos(), {
       chat_id: chatId,
       message_id: messageId
     });
-  } 
-  else if (data === "volver_principal") {
-    bot.editMessageReplyMarkup(obtenerBotoneraPrincipal(), {
+  } else if (data === "volver_principal") {
+    await bot.editMessageReplyMarkup(obtenerBotoneraPrincipal(), {
       chat_id: chatId,
       message_id: messageId
     });
-  } 
-  else if (data === "cancelar_borrador") {
-    delete borradoresPendientes[chatId];
-    bot.editMessageText("❌ *Borrador descartado.*", {
+  } else if (data === "cancelar_borrador") {
+    borradoresPendientes.delete(chatId);
+    await bot.editMessageText("❌ *Borrador descartado.*", {
       chat_id: chatId,
       message_id: messageId,
       parse_mode: "Markdown"
     });
-  } 
-  // SELECCIÓN DE CAMPOS INDIVIDUALES A EDITAR
-  else if (data.startsWith("edit_")) {
+  } else if (data.startsWith("edit_")) {
     const nombresCampos = {
       edit_nap_puerto: "NAP y Puerto",
       edit_potencias: "Potencias⚡️",
@@ -321,27 +335,28 @@ async function procesarCallbackQuery(callbackQuery) {
     };
 
     const campoSeleccionado = nombresCampos[data] || "el campo elegido";
-    estadoEdicion[chatId] = campoSeleccionado;
+    estadoEdicion.set(chatId, campoSeleccionado);
 
-    bot.sendMessage(chatId, `✍️ *Modo edición activado:* Envía por texto o voz la corrección para *${campoSeleccionado}*.`, {
+    await enviarSeguro(chatId, `✍️ *Modo edición activado:* Envía por texto o voz la corrección para *${campoSeleccionado}*.`, {
       parse_mode: "Markdown"
     });
   }
 }
 
 // RUTAS DE WEBHOOK
-app.post(`/bot${TELEGRAM_TOKEN}`, (req, res) => {
-  if (req.body) {
-    if (req.body.message) {
-      procesarMensaje(req.body.message);
-    } else if (req.body.callback_query) {
-      procesarCallbackQuery(req.body.callback_query);
-    }
-  }
+app.post(`/bot${TELEGRAM_TOKEN}`, async (req, res) => {
   res.sendStatus(200);
+  if (!req.body) return;
+
+  if (req.body.message) {
+    await procesarMensaje(req.body.message);
+  } else if (req.body.callback_query) {
+    await procesarCallbackQuery(req.body.callback_query);
+  }
 });
 
 app.get('/', (req, res) => res.send('Bot interactivo activo (Groq Engine)'));
+app.get('/health', (req, res) => res.status(200).json({ ok: true }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
