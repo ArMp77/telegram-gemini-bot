@@ -22,7 +22,7 @@ const historialChats = new Map();
 const borradoresPendientes = new Map();
 const estadoEdicion = new Map();
 
-const VOCABULARIO_TELECOM = "ThunderNet, ONU LANLY, Mercusys, ZTE, Huawei, Fiberhome, TP-Link, G51S, MR30G, PTB, IPTV, dBm, NAP, fusionado, refusionar, acometida, potencia, sin evidencia fotográfica, sin fluido eléctrico, sin luz en la zona, tirrap, tirraps, roseta, conector APC, conector UPC, metros de fibra, bobina, patchcord, teipe.";
+const VOCABULARIO_TELECOM = "ThunderNet, ONU LANLY,IIWUS, FV5001X, Patch Cord, GPON-ONU, VSOL, V-2801S-B, FAVANCA, Mercusys, ZTE, Huawei, Fiberhome, TP-Link, G51S, MR30G, PTB, IPTV, dBm, NAP, fusionado, refusionar, acometida, potencia, sin evidencia fotográfica, sin fluido eléctrico, sin luz en la zona, tirrap, tirraps, roseta, conector APC, conector UPC, metros de fibra, bobina, patchcord, teipe.";
 
 const SYSTEM_PROMPT = `
 Eres un asistente técnico de telecomunicaciones para ThunderNet. Tu tarea es extraer la información del ticket y dictado de campo para rellenar una plantilla técnica con máxima precisión.
